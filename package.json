@@ -1,0 +1,22 @@
+{
+  "name": "autotrade-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "frontend",
+    "backend"
+  ],
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev --parallel",
+    "lint": "turbo run lint",
+    "start": "npm run start:prod --prefix backend",
+    "start:prod": "npm run start:prod --prefix backend",
+    "start:dev": "npm run start:dev --prefix backend",
+    "test": "turbo run test"
+  },
+  "packageManager": "npm@10.9.2",
+  "devDependencies": {
+    "turbo": "^2.0.0"
+  }
+}
