@@ -9,11 +9,9 @@ import { JwtService } from '@nestjs/jwt';
 import { CjService } from '../cj/cj.service';
 import { RedisService } from '../redis/redis.service';
 import { UsersService } from '../users/users.service';
+import type { Review as PrismaReview } from '../../../generated/prisma/client.js';
+import { PrismaService } from '../database/prisma.service';
 import { CreateReviewDto } from './dto/create-review.dto';
-import { Review } from './schemas/review.schema';
-import { Order } from '../orders/schemas/order.schema';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
 
 type ProductQuery = {
   categoryId?: string;
@@ -47,8 +45,7 @@ export class ProductsService implements OnModuleInit {
     private readonly redisService: RedisService,
     private readonly usersService: UsersService,
     private readonly jwtService: JwtService,
-    @InjectModel(Review.name) private readonly reviewModel: Model<Review>,
-    @InjectModel(Order.name) private readonly orderModel: Model<Order>,
+    private readonly prisma: PrismaService,
   ) { }
 
   async onModuleInit() {
@@ -242,17 +239,19 @@ export class ProductsService implements OnModuleInit {
       }
     }
 
-    const review = await this.reviewModel.create({
-      productId: id,
-      rating: dto.rating,
-      comment: dto.comment.trim(),
-      userName,
+    const review = await this.prisma.review.create({
+      data: {
+        productId: id,
+        rating: dto.rating,
+        comment: dto.comment.trim(),
+        userName,
+      },
     });
 
     // Clear single product cache so the new review is immediately returned on reload
     await this.redisService.del(`product:${id}`);
 
-    return { review };
+    return { review: this.toReviewResponse(review) };
   }
 
 
@@ -392,17 +391,34 @@ export class ProductsService implements OnModuleInit {
   // ─── Private: helpers ─────────────────────────────────────────────────────
 
   private async withReviews(product: Record<string, any>, id: string) {
-    const reviews = await this.reviewModel
-      .find({ productId: id })
-      .sort({ createdAt: -1 })
-      .exec();
+    const reviews = await this.prisma.review.findMany({
+      where: { productId: id },
+      orderBy: { createdAt: 'desc' },
+    });
     const numReviews = reviews.length;
     const averageRating =
       numReviews > 0
         ? reviews.reduce((sum, r) => sum + r.rating, 0) / numReviews
         : (product.averageRating ?? 0);
 
-    return { ...product, reviews, numReviews, averageRating };
+    return {
+      ...product,
+      reviews: reviews.map((review) => this.toReviewResponse(review)),
+      numReviews,
+      averageRating,
+    };
+  }
+
+  private toReviewResponse(review: PrismaReview) {
+    return {
+      _id: review.id,
+      productId: review.productId,
+      rating: review.rating,
+      comment: review.comment,
+      userName: review.userName,
+      createdAt: review.createdAt,
+      updatedAt: review.updatedAt,
+    };
   }
 
   private async resolveUser(token: string) {

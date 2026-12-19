@@ -1,7 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
-import { Product, ProductDocument } from '../products/schemas/product.schema';
+import type {
+  Product as PrismaProduct,
+  ProductVariant as PrismaProductVariant,
+} from '../../../generated/prisma/client.js';
+import { PrismaService } from '../database/prisma.service';
 import { RedisService } from '../redis/redis.service';
 import { REDIS_TTL } from '../redis/redis.constants';
 
@@ -10,8 +12,7 @@ export class SearchRepository {
   private readonly logger = new Logger(SearchRepository.name);
 
   constructor(
-    @InjectModel(Product.name)
-    private readonly productModel: Model<ProductDocument>,
+    private readonly prisma: PrismaService,
     private readonly redisService: RedisService,
   ) {}
 
@@ -62,15 +63,16 @@ export class SearchRepository {
       );
     }
 
-    // 3. MongoDB fallback for any remaining misses
-    if (missing.size > 0 && this.productModel) {
+    // 3. PostgreSQL/Prisma fallback for any remaining misses
+    if (missing.size > 0) {
       try {
-        const mongoProducts = await this.productModel
-          .find({ pid: { $in: Array.from(missing) } })
-          .lean()
-          .exec();
-        for (const p of mongoProducts) {
-          const pid = String(p.pid || p.id || p._id || '');
+        const dbProducts = await this.prisma.product.findMany({
+          where: { pid: { in: Array.from(missing) } },
+          include: { variants: true },
+        });
+        for (const product of dbProducts) {
+          const p = this.toProductResponse(product);
+          const pid = String(p.pid || p._id || '');
           if (pid) {
             resultMap.set(pid, p);
             missing.delete(pid);
@@ -78,7 +80,7 @@ export class SearchRepository {
         }
       } catch (err: any) {
         this.logger.warn(
-          `[SearchRepository] Mongo fallback query failed: ${err?.message ?? err}`,
+          `[SearchRepository] Postgres fallback query failed: ${err?.message ?? err}`,
         );
       }
     }
@@ -234,17 +236,39 @@ export class SearchRepository {
       return warehouseProducts;
     }
 
-    // Fallback to MongoDB
-    if (this.productModel) {
-      try {
-        return await this.productModel.find().lean().exec();
-      } catch (err: any) {
-        this.logger.warn(
-          `[SearchRepository] Mongo getAllProducts failed: ${err?.message ?? err}`,
-        );
-      }
+    // Fallback to PostgreSQL/Prisma
+    try {
+      const dbProducts = await this.prisma.product.findMany({
+        include: { variants: true },
+      });
+      return dbProducts.map((product) => this.toProductResponse(product));
+    } catch (err: any) {
+      this.logger.warn(
+        `[SearchRepository] Postgres getAllProducts failed: ${err?.message ?? err}`,
+      );
     }
 
     return [];
+  }
+
+  private toProductResponse(
+    product: PrismaProduct & { variants: PrismaProductVariant[] },
+  ) {
+    const { id, variants, ...rest } = product;
+    return {
+      _id: id,
+      ...rest,
+      variants: variants.map((variant) => {
+        const { id: _id, productId: _productId, data, ...fields } = variant;
+        const extra =
+          data && typeof data === 'object' && !Array.isArray(data)
+            ? (data as Record<string, any>)
+            : {};
+        const definedFields = Object.fromEntries(
+          Object.entries(fields).filter(([, value]) => value != null),
+        );
+        return { ...extra, ...definedFields };
+      }),
+    };
   }
 }

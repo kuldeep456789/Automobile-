@@ -20,15 +20,14 @@ import { UsersService } from '../users/users.service';
 import { User } from '../users/schemas/user.schema';
 import { Order } from '../orders/schemas/order.schema';
 import { ReturnRequest } from '../returns/schemas/return.schema';
-import { Coupon } from './schemas/coupon.schema';
 import { Notification } from './schemas/notification.schema';
 import { ActivityLog } from './schemas/activity-log.schema';
-import { Settings } from './schemas/settings.schema';
 import { Product } from '../products/schemas/product.schema';
 import { CustomerIssue } from './schemas/customer-issue.schema';
 import { UserActivityLog } from '../users/schemas/user-activity-log.schema';
 import { SearchRepository } from '../search/search.repository';
 
+import { PrismaService } from '../database/prisma.service';
 import { SettingsService } from '../settings/settings.service';
 
 @Controller('admin')
@@ -38,12 +37,11 @@ export class AdminController {
     @InjectModel(Order.name) private readonly orderModel: Model<Order>,
     @InjectModel(ReturnRequest.name)
     private readonly returnModel: Model<ReturnRequest>,
-    @InjectModel(Coupon.name) private readonly couponModel: Model<Coupon>,
     @InjectModel(Notification.name)
     private readonly notificationModel: Model<Notification>,
     @InjectModel(ActivityLog.name)
     private readonly activityLogModel: Model<ActivityLog>,
-    @InjectModel(Settings.name) private readonly settingsModel: Model<Settings>,
+    private readonly prisma: PrismaService,
     @InjectModel(Product.name) private readonly productModel: Model<Product>,
     @InjectModel(CustomerIssue.name)
     private readonly customerIssueModel: Model<CustomerIssue>,
@@ -80,7 +78,7 @@ export class AdminController {
 
   @Patch('settings')
   async updateSettings(
-    @Body() updateData: Partial<Settings>,
+    @Body() updateData: Record<string, any>,
     @Headers('authorization') authorization?: string,
   ) {
     await this.requireAdmin(authorization);
@@ -179,7 +177,7 @@ export class AdminController {
       ]).exec()
     ]);
 
-    const settings = await this.settingsModel.findOne().lean().exec();
+    const settings = await this.prisma.settings.findFirst();
     const gstRate = settings?.gstRate || 18;
 
     const stats = revenueStats[0] || { totalRevenue: 0, todayRevenue: 0, weeklyRevenue: 0, monthlyRevenue: 0, orderCount: 0 };
@@ -453,72 +451,6 @@ export class AdminController {
     );
     return { message: 'Return status updated', return: ret };
   }
-
-
-  @Get('coupons')
-  async getCoupons(@Headers('authorization') authorization?: string) {
-    await this.requireAdmin(authorization);
-    const coupons = await this.couponModel
-      .find()
-      .sort({ createdAt: -1 })
-      .lean()
-      .exec();
-    return { coupons };
-  }
-
-  @Post('coupons')
-  async createCoupon(
-    @Body()
-    body: {
-      code: string;
-      discountType: 'percentage' | 'fixed';
-      discountValue: number;
-      minOrderAmount?: number;
-      maxUses?: number;
-      expiresAt?: string;
-    },
-    @Headers('authorization') authorization?: string,
-  ) {
-    await this.requireAdmin(authorization);
-    const existing = await this.couponModel
-      .findOne({ code: body.code.toUpperCase() })
-      .exec();
-    if (existing) throw new ConflictException('Coupon code already exists');
-    const coupon = await this.couponModel.create({
-      ...body,
-      code: body.code.toUpperCase(),
-      usedCount: 0,
-      isActive: true,
-    });
-    await this.logActivity('coupon_created', `Created coupon ${coupon.code}`);
-    return { coupon };
-  }
-
-  @Patch('coupons/:id')
-  async toggleCoupon(
-    @Param('id') id: string,
-    @Body() body: { isActive: boolean },
-    @Headers('authorization') authorization?: string,
-  ) {
-    await this.requireAdmin(authorization);
-    const coupon = await this.couponModel
-      .findByIdAndUpdate(id, { isActive: body.isActive }, { new: true })
-      .exec();
-    if (!coupon) throw new NotFoundException('Coupon not found');
-    return { coupon };
-  }
-
-  @Delete('coupons/:id')
-  async deleteCoupon(
-    @Param('id') id: string,
-    @Headers('authorization') authorization?: string,
-  ) {
-    await this.requireAdmin(authorization);
-    const coupon = await this.couponModel.findByIdAndDelete(id).exec();
-    if (!coupon) throw new NotFoundException('Coupon not found');
-    return { message: 'Coupon deleted' };
-  }
-
 
   @Get('notifications')
   async getNotifications(@Headers('authorization') authorization?: string) {

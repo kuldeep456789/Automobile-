@@ -3,17 +3,15 @@ import {
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
 import { JwtService } from '@nestjs/jwt';
-import { Model, Types } from 'mongoose';
+import { PrismaService } from '../database/prisma.service';
 import { UsersService } from '../users/users.service';
 import { AddWishlistItemDto } from './dto/add-wishlist-item.dto';
-import { Wishlist } from './schemas/wishlist.schema';
 
 @Injectable()
 export class WishlistService {
   constructor(
-    @InjectModel(Wishlist.name) private readonly wishlistModel: Model<Wishlist>,
+    private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly usersService: UsersService,
   ) {}
@@ -21,7 +19,7 @@ export class WishlistService {
   async getWishlist(token: string) {
     const user = await this.resolveUser(token);
     const wishlist = await this.getOrCreateWishlist(user.id);
-    return { wishlist };
+    return { wishlist: this.toResponse(wishlist) };
   }
 
   async addItem(token: string, dto: AddWishlistItemDto) {
@@ -32,12 +30,22 @@ export class WishlistService {
     const user = await this.resolveUser(token);
     const wishlist = await this.getOrCreateWishlist(user.id);
 
-    if (!wishlist.productIds.includes(dto.productId)) {
-      wishlist.productIds.push(dto.productId);
-      await wishlist.save();
-    }
+    await this.prisma.wishlistItem.upsert({
+      where: {
+        wishlistId_productId: {
+          wishlistId: wishlist.id,
+          productId: dto.productId,
+        },
+      },
+      create: {
+        wishlistId: wishlist.id,
+        productId: dto.productId,
+      },
+      update: {},
+    });
 
-    return { wishlist };
+    const updated = await this.findWishlistById(wishlist.id);
+    return { wishlist: this.toResponse(updated) };
   }
 
   async removeItem(token: string, productId: string) {
@@ -47,9 +55,16 @@ export class WishlistService {
 
     const user = await this.resolveUser(token);
     const wishlist = await this.getOrCreateWishlist(user.id);
-    wishlist.productIds = wishlist.productIds.filter((id) => id !== productId);
-    await wishlist.save();
-    return { wishlist };
+
+    await this.prisma.wishlistItem.deleteMany({
+      where: {
+        wishlistId: wishlist.id,
+        productId,
+      },
+    });
+
+    const updated = await this.findWishlistById(wishlist.id);
+    return { wishlist: this.toResponse(updated) };
   }
 
   private async resolveUser(token: string) {
@@ -68,10 +83,45 @@ export class WishlistService {
   }
 
   private async getOrCreateWishlist(userId: string) {
-    const objectId = new Types.ObjectId(userId);
     return (
-      (await this.wishlistModel.findOne({ userId: objectId }).exec()) ??
-      (await this.wishlistModel.create({ userId: objectId, productIds: [] }))
+      (await this.prisma.wishlist.findUnique({ where: { userId } })) ??
+      (await this.prisma.wishlist.create({
+        data: {
+          userId,
+          items: { create: [] },
+        },
+      }))
     );
+  }
+
+  private async findWishlistById(id: string) {
+    const wishlist = await this.prisma.wishlist.findUnique({
+      where: { id },
+      include: { items: true },
+    });
+
+    if (!wishlist) {
+      throw new UnauthorizedException('Invalid or expired token');
+    }
+
+    return wishlist;
+  }
+
+  private toResponse(wishlist: {
+    id: string;
+    userId: string;
+    createdAt: Date;
+    updatedAt: Date;
+    items?: Array<{ productId: string }>;
+  }) {
+    const items = wishlist.items ?? [];
+
+    return {
+      id: wishlist.id,
+      userId: wishlist.userId,
+      productIds: items.map((item) => item.productId),
+      createdAt: wishlist.createdAt,
+      updatedAt: wishlist.updatedAt,
+    };
   }
 }

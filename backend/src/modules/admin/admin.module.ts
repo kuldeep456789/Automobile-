@@ -8,13 +8,11 @@ import {
   ReturnRequest,
   ReturnRequestSchema,
 } from '../returns/schemas/return.schema';
-import { Coupon, CouponSchema } from './schemas/coupon.schema';
 import {
   Notification,
   NotificationSchema,
 } from './schemas/notification.schema';
 import { ActivityLog, ActivityLogSchema } from './schemas/activity-log.schema';
-import { Settings, SettingsSchema } from './schemas/settings.schema';
 import { UserActivityLog, UserActivityLogSchema } from '../users/schemas/user-activity-log.schema';
 
 import { UsersModule } from '../users/users.module';
@@ -35,10 +33,8 @@ import { SettingsModule } from '../settings/settings.module';
       { name: User.name, schema: UserSchema },
       { name: Order.name, schema: OrderSchema },
       { name: ReturnRequest.name, schema: ReturnRequestSchema },
-      { name: Coupon.name, schema: CouponSchema },
       { name: Notification.name, schema: NotificationSchema },
       { name: ActivityLog.name, schema: ActivityLogSchema },
-      { name: Settings.name, schema: SettingsSchema },
       { name: CustomerIssue.name, schema: CustomerIssueSchema },
       { name: Product.name, schema: ProductSchema },
       { name: UserActivityLog.name, schema: UserActivityLogSchema },

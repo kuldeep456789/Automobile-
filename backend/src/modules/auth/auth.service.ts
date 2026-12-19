@@ -19,7 +19,7 @@ import { authenticator } from 'otplib';
 import * as qrcode from 'qrcode';
 import { validatePassword } from '../../common/validators/password.validator';
 import { UserActivityLogService } from '../users/user-activity-log.service';
-import { EventType, RegistrationStatus, VerificationStatus } from '../users/schemas/user-activity-log.schema';
+import { EventType, RegistrationStatus, VerificationStatus } from '../../../generated/prisma/client.js';
 
 import { SettingsService } from '../settings/settings.service';
 
@@ -267,9 +267,9 @@ export class AuthService {
     this.activityLogService.logEvent({
       email: normalizedEmail,
       userName: firstName,
-      eventType: EventType.REGISTRATION_STARTED,
-      registrationStatus: RegistrationStatus.IN_PROGRESS,
-      verificationStatus: VerificationStatus.PENDING,
+      eventType: EventType.registration_started,
+      registrationStatus: RegistrationStatus.in_progress,
+      verificationStatus: VerificationStatus.pending,
       ipAddress: ip,
       userAgent: userAgent,
     });
@@ -320,9 +320,9 @@ export class AuthService {
       userId: user.id || (user as any)._id?.toString(),
       email: normalizedEmail,
       userName: fullName,
-      eventType: EventType.ACCOUNT_CREATED,
-      registrationStatus: RegistrationStatus.COMPLETED,
-      verificationStatus: VerificationStatus.VERIFIED,
+      eventType: EventType.account_created,
+      registrationStatus: RegistrationStatus.completed,
+      verificationStatus: VerificationStatus.verified,
       ipAddress: ip,
       userAgent: userAgent,
     });
@@ -344,7 +344,7 @@ export class AuthService {
       this.recordFailure(this.loginFailures, normalizedEmail, Date.now(), LOGIN_RATE_LIMIT);
       this.activityLogService.logEvent({
         email: normalizedEmail,
-        eventType: EventType.LOGIN_FAILED,
+        eventType: EventType.login_failed,
         ipAddress: ip,
         userAgent: userAgent,
         metadata: { reason: 'User not found' },
@@ -357,9 +357,9 @@ export class AuthService {
       this.recordFailure(this.loginFailures, normalizedEmail, Date.now(), LOGIN_RATE_LIMIT);
       this.activityLogService.logEvent({
         email: normalizedEmail,
-        userId: userDoc.id || userDoc._id?.toString(),
+        userId: userDoc.id,
         userName: userDoc.name,
-        eventType: EventType.LOGIN_FAILED,
+        eventType: EventType.login_failed,
         ipAddress: ip,
         userAgent: userAgent,
         metadata: { reason: 'Incorrect password' },
@@ -371,7 +371,7 @@ export class AuthService {
 
     if (userDoc.isTwoFactorEnabled) {
       const tempToken = await this.jwtService.signAsync(
-        { sub: userDoc.id || userDoc._id?.toString(), purpose: '2fa-pending' },
+        { sub: userDoc.id, purpose: '2fa-pending' },
         { expiresIn: TWO_FA_TEMP_TOKEN_TTL },
       );
       return { requiresTwoFactor: true, tempToken };
@@ -386,7 +386,7 @@ export class AuthService {
       email: normalizedEmail,
       userId: safeUser.id,
       userName: safeUser.name,
-      eventType: EventType.LOGIN_SUCCESS,
+      eventType: EventType.login_success,
       ipAddress: ip,
       userAgent: userAgent,
     });
@@ -417,7 +417,7 @@ export class AuthService {
       email: userDoc.email,
       userId: safeUser.id,
       userName: safeUser.name,
-      eventType: EventType.LOGIN_SUCCESS,
+      eventType: EventType.login_success,
       ipAddress: ip,
       userAgent: userAgent,
       metadata: { '2fa': true }
@@ -470,7 +470,7 @@ export class AuthService {
       this.activityLogService.logEvent({
         userId,
         email,
-        eventType: EventType.LOGOUT,
+        eventType: EventType.logout,
         ipAddress: ip,
         userAgent: userAgent,
       });
@@ -498,7 +498,7 @@ export class AuthService {
       userId: user.id || (user as any)._id?.toString(),
       email: normalizedEmail,
       userName: user.name,
-      eventType: EventType.PASSWORD_RESET_REQUESTED,
+      eventType: EventType.password_reset_requested,
       ipAddress: ip,
       userAgent: userAgent,
     });
@@ -547,7 +547,7 @@ export class AuthService {
       userId: user.id || (user as any)._id?.toString(),
       email: normalizedEmail,
       userName: user.name,
-      eventType: EventType.PASSWORD_RESET_COMPLETED,
+      eventType: EventType.password_reset_completed,
       ipAddress: ip,
       userAgent: userAgent,
     });
@@ -588,9 +588,7 @@ export class AuthService {
     const userDoc = await this.usersService.findByIdWithSecret(userId);
     if (!userDoc) throw new NotFoundException('User not found.');
 
-    userDoc.twoFactorSecret = cleanSecret;
-    userDoc.isTwoFactorEnabled = true;
-    await userDoc.save();
+    await this.usersService.updateTwoFactorAuth(userId, cleanSecret, true);
 
     return { success: true, message: 'Two-factor authentication enabled successfully.' };
   }
@@ -599,9 +597,7 @@ export class AuthService {
     const userDoc = await this.usersService.findByIdWithSecret(userId);
     if (!userDoc) throw new NotFoundException('User not found.');
 
-    userDoc.twoFactorSecret = undefined;
-    userDoc.isTwoFactorEnabled = false;
-    await userDoc.save();
+    await this.usersService.updateTwoFactorAuth(userId, null, false);
 
     return { success: true, message: 'Two-factor authentication disabled.' };
   }

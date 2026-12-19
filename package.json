@@ -18,5 +18,9 @@
   "packageManager": "npm@10.9.2",
   "devDependencies": {
     "turbo": "^2.0.0"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "^7.10.1",
+    "pg": "^8.23.1"
   }
 }

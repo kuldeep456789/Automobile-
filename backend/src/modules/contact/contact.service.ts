@@ -1,14 +1,12 @@
 import { Injectable, InternalServerErrorException } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
-import { Contact } from './schemas/contact.schema';
 import { MailService } from '../mail/mail.service';
+import { PrismaService } from '../database/prisma.service';
 
 @Injectable()
 export class ContactService {
   constructor(
-    @InjectModel(Contact.name) private contactModel: Model<Contact>,
-    private mailService: MailService,
+    private readonly prisma: PrismaService,
+    private readonly mailService: MailService,
   ) {}
 
   async createContactMessage(data: {
@@ -18,17 +16,18 @@ export class ContactService {
     message: string;
   }) {
     try {
-      const newContact = new this.contactModel({
-        name: data.name?.trim(),
-        email: data.email?.toLowerCase().trim(),
-        subject: data.subject?.trim(),
-        message: data.message?.trim(),
-        status: 'pending',
+      const saved = await this.prisma.contact.create({
+        data: {
+          name: data.name?.trim(),
+          email: data.email?.toLowerCase().trim(),
+          subject: data.subject?.trim(),
+          message: data.message?.trim(),
+          status: 'pending',
+        },
       });
-      const saved = await newContact.save();
       console.log(
-        '[ContactService] Contact message saved to MongoDB successfully ID:',
-        saved._id,
+        '[ContactService] Contact message saved successfully ID:',
+        saved.id,
       );
 
       // Send email alert to admin asynchronously
@@ -44,11 +43,11 @@ export class ContactService {
       return {
         success: true,
         message: 'Message sent successfully',
-        data: saved,
+        data: this.toResponse(saved),
       };
     } catch (error: any) {
       console.error(
-        '[ContactService] Error saving contact message to MongoDB:',
+        '[ContactService] Error saving contact message to database:',
         error,
       );
       throw new InternalServerErrorException(
@@ -59,7 +58,10 @@ export class ContactService {
 
   async findAll() {
     try {
-      return await this.contactModel.find().sort({ createdAt: -1 }).exec();
+      const contacts = await this.prisma.contact.findMany({
+        orderBy: { createdAt: 'desc' },
+      });
+      return contacts.map((contact) => this.toResponse(contact));
     } catch (error) {
       throw new InternalServerErrorException(
         'Failed to fetch contact messages',
@@ -71,17 +73,16 @@ export class ContactService {
     try {
       const clean = (email || '').trim();
       if (!clean) return [];
-      return await this.contactModel
-        .find({
+      const contacts = await this.prisma.contact.findMany({
+        where: {
           email: {
-            $regex: new RegExp(
-              `^${clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`,
-              'i',
-            ),
+            equals: clean,
+            mode: 'insensitive',
           },
-        })
-        .sort({ createdAt: -1 })
-        .exec();
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      return contacts.map((contact) => this.toResponse(contact));
     } catch (error) {
       throw new InternalServerErrorException('Failed to fetch user messages');
     }
@@ -89,10 +90,14 @@ export class ContactService {
 
   async updateStatus(id: string, status: string) {
     try {
-      const updated = await this.contactModel
-        .findByIdAndUpdate(id, { status }, { new: true })
-        .exec();
-      return updated;
+      const existing = await this.prisma.contact.findUnique({ where: { id } });
+      if (!existing) return null;
+
+      const updated = await this.prisma.contact.update({
+        where: { id },
+        data: { status: status as any },
+      });
+      return this.toResponse(updated);
     } catch (error) {
       throw new InternalServerErrorException('Failed to update message status');
     }
@@ -100,16 +105,46 @@ export class ContactService {
 
   async replyMessage(id: string, adminReply: string, status = 'resolved') {
     try {
-      const updated = await this.contactModel
-        .findByIdAndUpdate(
-          id,
-          { adminReply, repliedAt: new Date(), status },
-          { new: true },
-        )
-        .exec();
-      return updated;
+      const existing = await this.prisma.contact.findUnique({ where: { id } });
+      if (!existing) return null;
+
+      const updated = await this.prisma.contact.update({
+        where: { id },
+        data: {
+          adminReply,
+          repliedAt: new Date(),
+          status: status as any,
+        },
+      });
+      return this.toResponse(updated);
     } catch (error) {
       throw new InternalServerErrorException('Failed to save reply');
     }
+  }
+
+  private toResponse(contact: {
+    id: string;
+    name: string;
+    email: string;
+    subject: string;
+    message: string;
+    status: string;
+    adminReply: string | null;
+    repliedAt: Date | null;
+    createdAt: Date;
+    updatedAt: Date;
+  }) {
+    return {
+      _id: contact.id,
+      name: contact.name,
+      email: contact.email,
+      subject: contact.subject,
+      message: contact.message,
+      status: contact.status,
+      ...(contact.adminReply != null ? { adminReply: contact.adminReply } : {}),
+      ...(contact.repliedAt ? { repliedAt: contact.repliedAt } : {}),
+      createdAt: contact.createdAt,
+      updatedAt: contact.updatedAt,
+    };
   }
 }

@@ -3,18 +3,28 @@ import {
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
 import { JwtService } from '@nestjs/jwt';
-import { Model, Types } from 'mongoose';
+import type {
+  Order as PrismaOrder,
+  OrderCurrency,
+  OrderItem as PrismaOrderItem,
+  PaymentStatus,
+  ShippingDetails as PrismaShippingDetails,
+} from '../../../generated/prisma/client.js';
+import { PrismaService } from '../database/prisma.service';
 import { UsersService } from '../users/users.service';
 import { SearchRepository } from '../search/search.repository';
 import { CreateOrderDto } from './dto/create-order.dto';
-import { Order } from './schemas/order.schema';
+
+type OrderWithRelations = PrismaOrder & {
+  items: PrismaOrderItem[];
+  shippingDetails: PrismaShippingDetails | null;
+};
 
 @Injectable()
 export class OrdersService {
   constructor(
-    @InjectModel(Order.name) private readonly orderModel: Model<Order>,
+    private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly usersService: UsersService,
     private readonly searchRepository: SearchRepository,
@@ -22,14 +32,15 @@ export class OrdersService {
 
   async getOrders(token: string) {
     const user = await this.resolveUser(token);
-    const orders = await this.orderModel
-      .find({
-        userId: new Types.ObjectId(user.id),
-        status: { $ne: 'cancelled' },
-      })
-      .sort({ createdAt: -1 })
-      .lean()
-      .exec();
+    const orderRecords = await this.prisma.order.findMany({
+      where: {
+        userId: user.id,
+        status: { not: 'cancelled' },
+      },
+      orderBy: { createdAt: 'desc' },
+      include: { items: true, shippingDetails: true },
+    });
+    const orders = orderRecords.map((order) => this.toOrderResponse(order));
 
     try {
       await this.searchRepository.enrichOrderItemsBatch(orders);
@@ -47,21 +58,24 @@ export class OrdersService {
     const user = await this.resolveUser(token);
 
     const cleanId = (id || '').trim().replace(/^#/, '');
-    let order;
+    let order: OrderWithRelations | null = null;
 
-    if (Types.ObjectId.isValid(cleanId) && cleanId.length === 24) {
-      order = await this.orderModel.findById(cleanId).lean().exec();
+    if (/^[0-9a-fA-F]{24}$/.test(cleanId)) {
+      order = await this.prisma.order.findUnique({
+        where: { id: cleanId },
+        include: { items: true, shippingDetails: true },
+      });
     } else {
-      const allOrders = await this.orderModel
-        .find()
-        .sort({ createdAt: -1 })
-        .lean()
-        .exec();
-      order = allOrders.find(
-        (o: any) =>
-          o._id.toString().toUpperCase().endsWith(cleanId.toUpperCase()) ||
-          o._id.toString().toUpperCase() === cleanId.toUpperCase(),
-      );
+      const allOrders = await this.prisma.order.findMany({
+        orderBy: { createdAt: 'desc' },
+        include: { items: true, shippingDetails: true },
+      });
+      order =
+        allOrders.find(
+          (o) =>
+            o.id.toUpperCase().endsWith(cleanId.toUpperCase()) ||
+            o.id.toUpperCase() === cleanId.toUpperCase(),
+        ) ?? null;
     }
 
     if (!order) {
@@ -77,11 +91,12 @@ export class OrdersService {
       );
     }
 
+    const orderResponse = this.toOrderResponse(order);
     try {
-      await this.searchRepository.enrichOrderItems(order.items);
+      await this.searchRepository.enrichOrderItems(orderResponse.items);
     } catch (e) {}
 
-    return { order };
+    return { order: orderResponse };
   }
 
   async createOrder(token: string, dto: CreateOrderDto) {
@@ -96,23 +111,50 @@ export class OrdersService {
     }
 
     const paymentMethod = 'Stripe';
-    const paymentStatus = 'pending';
+    const paymentStatus: PaymentStatus = 'pending';
 
     const items = await this.resolveItemVids(dto.items);
 
-    const order = await this.orderModel.create({
-      userId: new Types.ObjectId(user.id),
-      items,
-      totalAmount: dto.totalAmount,
-      currency: dto.currency || 'INR',
-      status: 'pending',
-      paymentProvider: paymentMethod,
-      paymentStatus,
-      shippingDetails: dto.shippingDetails,
+    const orderRecord = await this.prisma.order.create({
+      data: {
+        userId: user.id,
+        totalAmount: dto.totalAmount,
+        currency: (dto.currency || 'INR') as OrderCurrency,
+        status: 'pending',
+        paymentProvider: paymentMethod,
+        paymentStatus,
+        items: {
+          create: items.map((item) => ({
+            productId: item.productId,
+            vid: item.vid ?? undefined,
+            sku: item.sku ?? undefined,
+            color: item.color ?? undefined,
+            size: item.size ?? undefined,
+            quantity: item.quantity,
+          })),
+        },
+        ...(dto.shippingDetails
+          ? {
+              shippingDetails: {
+                create: {
+                  customerName: dto.shippingDetails.customerName ?? undefined,
+                  address: dto.shippingDetails.address ?? undefined,
+                  city: dto.shippingDetails.city ?? undefined,
+                  province: dto.shippingDetails.province ?? undefined,
+                  countryCode: dto.shippingDetails.countryCode ?? undefined,
+                  country: dto.shippingDetails.country ?? undefined,
+                  zip: dto.shippingDetails.zip ?? undefined,
+                  phone: dto.shippingDetails.phone ?? undefined,
+                },
+              },
+            }
+          : {}),
+      },
+      include: { items: true, shippingDetails: true },
     });
 
     return {
-      order,
+      order: this.toOrderResponse(orderRecord),
       payment: {
         provider: paymentMethod,
         status: paymentStatus,
@@ -122,7 +164,10 @@ export class OrdersService {
 
   async cancelOrder(token: string, id: string) {
     const user = await this.resolveUser(token);
-    const order = await this.orderModel.findById(id).exec();
+    const order = await this.prisma.order.findUnique({
+      where: { id },
+      include: { items: true, shippingDetails: true },
+    });
     if (!order) throw new BadRequestException('Order not found');
 
     const orderUserId = order.userId ? order.userId.toString() : '';
@@ -140,9 +185,61 @@ export class OrdersService {
       );
     }
 
-    order.status = 'cancelled';
-    await order.save();
-    return { message: 'Order cancelled successfully', order };
+    const updated = await this.prisma.order.update({
+      where: { id },
+      data: { status: 'cancelled' },
+      include: { items: true, shippingDetails: true },
+    });
+    return {
+      message: 'Order cancelled successfully',
+      order: this.toOrderResponse(updated),
+    };
+  }
+
+  private toOrderResponse(order: OrderWithRelations) {
+    const shippingDetails = order.shippingDetails;
+    return {
+      _id: order.id,
+      userId: order.userId,
+      items: order.items.map((item) => ({
+        productId: item.productId,
+        vid: item.vid ?? undefined,
+        sku: item.sku ?? undefined,
+        color: item.color ?? undefined,
+        size: item.size ?? undefined,
+        quantity: item.quantity,
+      })),
+      totalAmount: order.totalAmount,
+      currency: order.currency,
+      status: order.status,
+      paymentProvider: order.paymentProvider,
+      paymentStatus: order.paymentStatus,
+      paymentReference: order.paymentReference ?? undefined,
+      checkoutSessionId: order.checkoutSessionId ?? undefined,
+      paymentIntentId: order.paymentIntentId ?? undefined,
+      receiptUrl: order.receiptUrl ?? undefined,
+      cjOrderId: order.cjOrderId ?? undefined,
+      cjOrderIds: order.cjOrderIds ?? [],
+      cjSyncError: order.cjSyncError ?? undefined,
+      ...(shippingDetails
+        ? {
+            shippingDetails: {
+              customerName: shippingDetails.customerName ?? undefined,
+              address: shippingDetails.address ?? undefined,
+              city: shippingDetails.city ?? undefined,
+              province: shippingDetails.province ?? undefined,
+              countryCode: shippingDetails.countryCode ?? undefined,
+              country: shippingDetails.country ?? undefined,
+              zip: shippingDetails.zip ?? undefined,
+              phone: shippingDetails.phone ?? undefined,
+            },
+          }
+        : {}),
+      logisticName: order.logisticName ?? undefined,
+      fromCountryCode: order.fromCountryCode ?? undefined,
+      createdAt: order.createdAt,
+      updatedAt: order.updatedAt,
+    };
   }
 
   private async resolveItemVids(items: any[]) {

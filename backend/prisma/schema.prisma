@@ -1,0 +1,551 @@
+// Prisma schema for the AutoTrade backend (PostgreSQL / Neon).
+// This phase only defines the database layer. Service code is unchanged.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Enums (from the existing Mongoose @Prop enum definitions)
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  customer
+  admin
+}
+
+enum AdminCurrencyPreference {
+  INR
+  USD
+  EUR
+  GBP
+}
+
+enum EventType {
+  registration_started
+  account_created
+  verification_email_sent
+  email_verified
+  verification_expired
+  registration_abandoned
+  login_success
+  login_failed
+  logout
+  password_reset_requested
+  password_reset_completed
+  account_deleted
+}
+
+enum VerificationStatus {
+  pending
+  verified
+  expired
+  n_a @map("n/a")
+}
+
+enum RegistrationStatus {
+  in_progress
+  completed
+  abandoned
+}
+
+enum ContactStatus {
+  pending
+  resolved
+}
+
+enum CustomerIssuePriority {
+  low
+  medium
+  high
+  urgent
+}
+
+enum CustomerIssueStatus {
+  open
+  in_progress
+  resolved
+}
+
+enum NotificationType {
+  info
+  warning
+  success
+  error
+}
+
+enum OrderCurrency {
+  INR
+  USD
+  EUR
+}
+
+enum PaymentStatus {
+  paid
+  pending
+  failed
+}
+
+enum ReturnStatus {
+  requested
+  approved
+  item_received
+  refunded
+  rejected
+  item_not_received
+  not_refunded
+}
+
+enum RefundStatus {
+  pending
+  processing
+  completed
+}
+
+// ---------------------------------------------------------------------------
+// Users and user activity
+// Mongoose: users/schemas/user.schema.ts
+// ---------------------------------------------------------------------------
+
+model User {
+  id                      String                    @id @default(uuid())
+  name                    String
+  email                   String                    @unique
+  password                String
+  phone                   String?                   @unique
+  role                    UserRole                  @default(customer)
+  avatar                  String?
+  dateOfBirth             DateTime?
+  twoFactorSecret         String?
+  isTwoFactorEnabled      Boolean                   @default(false)
+  adminCurrencyPreference AdminCurrencyPreference   @default(INR)
+  createdAt               DateTime                  @default(now())
+  updatedAt               DateTime                  @updatedAt
+
+  wishlists       Wishlist[]
+  carts           Cart[]
+  orders          Order[]
+  returnRequests  ReturnRequest[]
+  customerIssues  CustomerIssue[]
+  activityLogs    UserActivityLog[]
+}
+
+// Mongoose: users/schemas/user-activity-log.schema.ts
+model UserActivityLog {
+  id                 String             @id @default(uuid())
+  userId             String?
+  userName           String?
+  email              String
+  eventType          EventType
+  verificationStatus VerificationStatus @default(n_a)
+  registrationStatus RegistrationStatus @default(completed)
+  ipAddress          String?
+  userAgent          String?
+  metadata           Json               @default("{}")
+  createdAt          DateTime           @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([eventType, createdAt(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([email, createdAt(sort: Desc)])
+}
+
+// ---------------------------------------------------------------------------
+// Wishlist
+// Mongoose: wishlist/schemas/wishlist.schema.ts
+// ---------------------------------------------------------------------------
+
+model Wishlist {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user  User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items WishlistItem[]
+
+  @@index([userId])
+}
+
+// Normalised from Wishlist.productIds: string[]
+model WishlistItem {
+  id         String @id @default(uuid())
+  wishlistId String
+  productId  String
+
+  wishlist Wishlist @relation(fields: [wishlistId], references: [id], onDelete: Cascade)
+
+  @@unique([wishlistId, productId])
+  @@index([productId])
+}
+
+// ---------------------------------------------------------------------------
+// Cart
+// Mongoose: cart/schemas/cart-item.schema.ts (CartItem + Cart)
+// ---------------------------------------------------------------------------
+
+model Cart {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items CartItem[]
+
+  @@index([userId])
+}
+
+// Normalised from Cart.items: CartItem[]
+model CartItem {
+  id        String @id @default(uuid())
+  cartId    String
+  productId String
+  quantity  Int
+
+  cart Cart @relation(fields: [cartId], references: [id], onDelete: Cascade)
+
+  @@unique([cartId, productId])
+  @@index([productId])
+}
+
+// ---------------------------------------------------------------------------
+// Contact
+// Mongoose: contact/schemas/contact.schema.ts
+// ---------------------------------------------------------------------------
+
+model Contact {
+  id         String        @id @default(uuid())
+  name       String
+  email      String
+  subject    String
+  message    String
+  status     ContactStatus @default(pending)
+  adminReply String?
+  repliedAt  DateTime?
+  createdAt  DateTime      @default(now())
+  updatedAt  DateTime      @updatedAt
+
+  @@index([email, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// Mongoose: settings/schemas/settings.schema.ts (SettingsService / global settings)
+// Mongoose: admin/schemas/settings.schema.ts (AdminController finance settings)
+// ---------------------------------------------------------------------------
+
+model Settings {
+  id                   String   @id @default(uuid())
+  storeName            String   @default("AutoTrade")
+  storeEmail           String   @default("hello@autotrade.in")
+  currency             String   @default("INR")
+  heroBannerImages     String[]
+  maintenanceMode      Boolean  @default(false)
+  freeShippingThreshold Int     @default(499)
+  socialLinks          Json     @default("{}")
+  logoUrl              String?
+  faviconUrl           String?
+  gstRate              Int      @default(18)
+  commissionRate       Int      @default(10)
+  gatewayFeePercent    Float    @default(2.9)
+  gatewayFixedFee      Float    @default(0.3)
+  settlementCycleDays  Int      @default(7)
+  currencyRateUSD      Float    @default(0.012)
+  currencyRateEUR      Float    @default(0.011)
+  currencyRateINR      Float    @default(1)
+  gstPercentage        Int      @default(18)
+  adminSecretCode      String   @default("secret_admin_123")
+  defaultDiscountPct   Int      @default(20)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+}
+
+model AdminSettings {
+  id                    String   @id @default(uuid())
+  storeName             String   @default("AutoTrade")
+  storeEmail            String   @default("hello@autotrade.in")
+  currency              String   @default("INR")
+  heroBannerImages      String[]
+  maintenanceMode       Boolean  @default(false)
+  freeShippingThreshold Int      @default(499)
+  socialLinks           Json     @default("{}")
+  logoUrl               String?
+  faviconUrl            String?
+  gstRate               Int      @default(18)
+  commissionRate        Int      @default(10)
+  gatewayFeePercent     Float    @default(2.9)
+  gatewayFixedFee       Float    @default(0.3)
+  settlementCycleDays   Int      @default(7)
+  adminSecretCode       String   @default("secret_admin_123")
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@map("AdminSettings")
+}
+
+// ---------------------------------------------------------------------------
+// Categories
+// Mongoose: categories has no schema (curated from cj/collections.ts)
+// ---------------------------------------------------------------------------
+
+// No Prisma model is required for categories; the existing CategoriesService
+// returns data derived from the Automobiles map in cj/collections.ts.
+
+// ---------------------------------------------------------------------------
+// Products, reviews and search
+// Mongoose: products/schemas/product.schema.ts
+// Mongoose: products/schemas/review.schema.ts
+// ---------------------------------------------------------------------------
+
+model Product {
+  id              String   @id @default(uuid())
+  pid             String   @unique
+  productName     String   @default("")
+  brand           String   @default("")
+  collectionType  String   @default("")
+  categoryId      String   @default("")
+  categoryName    String   @default("")
+  subcategoryName String   @default("")
+  subcategoryId   String   @default("")
+  price           Float    @default(0)
+  discountPrice   Float    @default(0)
+  images          String[]
+  colors          String[]
+  sizes           String[]
+  tags            String[]
+  description     String   @default("")
+  name            String   @default("")
+  title           String   @default("")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  variants ProductVariant[]
+
+  @@index([collectionType, categoryId])
+  @@index([subcategoryName])
+  @@index([categoryName])
+  @@index([brand])
+  @@index([updatedAt(sort: Desc)])
+}
+
+// Normalised from Product.variants: Array<Record<string, any>>
+model ProductVariant {
+  id            String  @id @default(uuid())
+  productId     String
+  vid           String?
+  variantId     String?
+  variantKey    String?
+  sku           String?
+  color         String?
+  size          String?
+  stock         Int?
+  price         Float?
+  variantImage  String?
+  image         String?
+  // Preserves any CJ-specific variant fields not listed above.
+  data          Json    @default("{}")
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+  @@index([vid])
+}
+
+model Review {
+  id        String   @id @default(uuid())
+  productId String
+  rating    Int
+  comment   String
+  userName  String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([productId, createdAt(sort: Desc)])
+}
+
+// ---------------------------------------------------------------------------
+// Orders
+// Mongoose: orders/schemas/order.schema.ts (Order, OrderItem, ShippingDetails)
+// ---------------------------------------------------------------------------
+
+model Order {
+  id               String        @id @default(uuid())
+  userId           String
+  totalAmount      Float         @default(0)
+  currency         OrderCurrency @default(INR)
+  status           String        @default("pending")
+  paymentProvider  String        @default("Stripe")
+  paymentStatus    PaymentStatus @default(pending)
+  paymentReference String?
+  checkoutSessionId String?      @unique
+  paymentIntentId  String?
+  receiptUrl       String?
+  cjOrderId        String?
+  cjOrderIds       String[]
+  cjSyncError      String?
+  logisticName     String?       @default("CJPacket")
+  fromCountryCode  String?       @default("CN")
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  user           User             @relation(fields: [userId], references: [id], onDelete: Restrict)
+  items          OrderItem[]
+  shippingDetails ShippingDetails?
+  returnRequests ReturnRequest[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  @@index([status])
+  @@index([paymentStatus])
+  @@index([paymentIntentId])
+}
+
+// Normalised from Order.items: OrderItem[]
+model OrderItem {
+  id        String  @id @default(uuid())
+  orderId   String
+  productId String
+  vid       String?
+  sku       String?
+  color     String?
+  size      String?
+  quantity  Int
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+  @@index([productId])
+}
+
+// Normalised from Order.shippingDetails (embedded sub-document)
+model ShippingDetails {
+  id           String  @id @default(uuid())
+  orderId      String  @unique
+  customerName String?
+  address      String?
+  city         String?
+  province     String?
+  countryCode  String?
+  country      String?
+  zip          String?
+  phone        String?
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+}
+
+// ---------------------------------------------------------------------------
+// Returns
+// Mongoose: returns/schemas/return.schema.ts (ReturnRequest + ReturnItem)
+// ---------------------------------------------------------------------------
+
+model ReturnRequest {
+  id                  String        @id @default(uuid())
+  userId              String
+  orderId             String
+  reason              String
+  description         String?
+  images              String[]
+  status              ReturnStatus  @default(requested)
+  pickupDate          DateTime?
+  refundAmount        Float         @default(0)
+  refundStatus        RefundStatus  @default(pending)
+  exchangeSize        String?
+  pickupAddress       Json?
+  adminRemarks        String?
+  totalItems          Int           @default(0)
+  totalReturnAmount   Float         @default(0)
+  approvedBy          String?
+  approvedAt          DateTime?
+  rejectedAt          DateTime?
+  refundTransactionId String?
+  pickupTrackingId    String?
+  isExchange          Boolean       @default(false)
+  exchangeOrderId     String?
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+
+  user  User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  order Order        @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  items ReturnItem[]
+
+  @@index([userId, orderId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([orderId])
+  @@index([status])
+  @@index([createdAt(sort: Desc)])
+}
+
+// Normalised from ReturnRequest.items: ReturnItem[]
+model ReturnItem {
+  id            String   @id @default(uuid())
+  returnRequestId String
+  productId     String
+  productName   String
+  productImage  String?
+  productSize   String?
+  productColor  String?
+  quantity      Int      @default(1)
+  price         Float?
+  sku           String?
+  variantId     String?
+
+  returnRequest ReturnRequest @relation(fields: [returnRequestId], references: [id], onDelete: Cascade)
+
+  @@index([returnRequestId])
+  @@index([productId])
+}
+
+// ---------------------------------------------------------------------------
+// Admin support data
+// Mongoose: admin/schemas/activity-log.schema.ts
+// Mongoose: admin/schemas/customer-issue.schema.ts
+// Mongoose: admin/schemas/notification.schema.ts
+// ---------------------------------------------------------------------------
+
+model ActivityLog {
+  id          String   @id @default(uuid())
+  action      String
+  description String
+  userId      String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([createdAt(sort: Desc)])
+}
+
+model CustomerIssue {
+  id          String              @id @default(uuid())
+  userId      String
+  subject     String
+  description String
+  priority    CustomerIssuePriority @default(medium)
+  status      CustomerIssueStatus   @default(open)
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId])
+  @@index([createdAt(sort: Desc)])
+}
+
+model Notification {
+  id          String           @id @default(uuid())
+  title       String
+  message     String
+  type        NotificationType @default(info)
+  targetRole  String           @default("all")
+  isRead      Boolean          @default(false)
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  @@index([createdAt(sort: Desc)])
+}

@@ -1,11 +1,15 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model, Types } from 'mongoose';
-import { UserActivityLog, UserActivityLogDocument, EventType, VerificationStatus, RegistrationStatus } from './schemas/user-activity-log.schema';
-import { Cron, CronExpression } from '@nestjs/schedule';
+import { Cron } from '@nestjs/schedule';
+import type { Prisma } from '../../../generated/prisma/client.js';
+import {
+  EventType,
+  RegistrationStatus,
+  VerificationStatus,
+} from '../../../generated/prisma/client.js';
+import { PrismaService } from '../database/prisma.service';
 
 export interface LogEventParams {
-  userId?: string | Types.ObjectId;
+  userId?: string | { toString(): string };
   userName?: string;
   email: string;
   eventType: EventType;
@@ -20,28 +24,29 @@ export interface LogEventParams {
 export class UserActivityLogService {
   private readonly logger = new Logger(UserActivityLogService.name);
 
-  constructor(
-    @InjectModel(UserActivityLog.name) private readonly logModel: Model<UserActivityLogDocument>,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   async logEvent(params: LogEventParams): Promise<void> {
     try {
       const updateData = {
-        userId: params.userId ? new Types.ObjectId(params.userId) : null,
+        userId: params.userId ? String(params.userId) : null,
         userName: params.userName,
         email: params.email,
         eventType: params.eventType,
-        verificationStatus: params.verificationStatus ?? VerificationStatus.NA,
-        registrationStatus: params.registrationStatus ?? RegistrationStatus.COMPLETED,
+        verificationStatus: params.verificationStatus ?? VerificationStatus.n_a,
+        registrationStatus:
+          params.registrationStatus ?? RegistrationStatus.completed,
         ipAddress: params.ipAddress,
         userAgent: params.userAgent,
-        metadata: params.metadata || {},
+        metadata: (params.metadata || {}) as Prisma.InputJsonValue,
       };
-      
-      const newLog = new this.logModel(updateData);
-      await newLog.save();
+
+      await this.prisma.userActivityLog.create({ data: updateData });
     } catch (error: any) {
-      this.logger.error(`Failed to log user activity event: ${params.eventType} for ${params.email}`, error?.stack || error);
+      this.logger.error(
+        `Failed to log user activity event: ${params.eventType} for ${params.email}`,
+        error?.stack || error,
+      );
     }
   }
 
@@ -54,50 +59,58 @@ export class UserActivityLogService {
 
       // Find 'registration_started' events older than 24 hours
       // that are still 'in_progress'
-      const startedLogs = await this.logModel.find({
-        eventType: EventType.REGISTRATION_STARTED,
-        registrationStatus: RegistrationStatus.IN_PROGRESS,
-        createdAt: { $lte: cutoffDate },
-      }).lean();
+      const startedLogs = await this.prisma.userActivityLog.findMany({
+        where: {
+          eventType: EventType.registration_started,
+          registrationStatus: RegistrationStatus.in_progress,
+          createdAt: { lte: cutoffDate },
+        },
+      });
 
       if (!startedLogs.length) return;
 
       for (const log of startedLogs) {
         // Check if there is an 'account_created' event for this email after the started log
-        const hasCompleted = await this.logModel.exists({
-          email: log.email,
-          eventType: EventType.ACCOUNT_CREATED,
-          createdAt: { $gt: log.createdAt },
+        const hasCompleted = await this.prisma.userActivityLog.findFirst({
+          where: {
+            email: log.email,
+            eventType: EventType.account_created,
+            createdAt: { gt: log.createdAt },
+          },
+          select: { id: true },
         });
 
         if (!hasCompleted) {
           // Log an abandoned event
           await this.logEvent({
             email: log.email,
-            userName: log.userName,
-            eventType: EventType.REGISTRATION_ABANDONED,
-            verificationStatus: VerificationStatus.EXPIRED,
-            registrationStatus: RegistrationStatus.ABANDONED,
-            ipAddress: log.ipAddress,
-            userAgent: log.userAgent,
-            metadata: { originalLogId: log._id },
+            userName: log.userName ?? undefined,
+            eventType: EventType.registration_abandoned,
+            verificationStatus: VerificationStatus.expired,
+            registrationStatus: RegistrationStatus.abandoned,
+            ipAddress: log.ipAddress ?? undefined,
+            userAgent: log.userAgent ?? undefined,
+            metadata: { originalLogId: log.id },
           });
 
           // Mark the original log as abandoned so we don't process it again
-          await this.logModel.updateOne(
-            { _id: log._id },
-            { $set: { registrationStatus: RegistrationStatus.ABANDONED } }
-          );
+          await this.prisma.userActivityLog.update({
+            where: { id: log.id },
+            data: { registrationStatus: RegistrationStatus.abandoned },
+          });
         } else {
-           // If completed, update the old log so we don't process again
-           await this.logModel.updateOne(
-            { _id: log._id },
-            { $set: { registrationStatus: RegistrationStatus.COMPLETED } }
-          );
+          // If completed, update the old log so we don't process again
+          await this.prisma.userActivityLog.update({
+            where: { id: log.id },
+            data: { registrationStatus: RegistrationStatus.completed },
+          });
         }
       }
     } catch (error: any) {
-      this.logger.error('Error in markAbandonedRegistrations cron job', error?.stack || error);
+      this.logger.error(
+        'Error in markAbandonedRegistrations cron job',
+        error?.stack || error,
+      );
     }
   }
 }

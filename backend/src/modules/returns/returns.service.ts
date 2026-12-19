@@ -4,27 +4,42 @@ import {
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
 import { JwtService } from '@nestjs/jwt';
-import { Model, Types } from 'mongoose';
+import type {
+  Prisma,
+  ReturnItem as PrismaReturnItem,
+  ReturnRequest as PrismaReturnRequest,
+  ReturnStatus,
+} from '../../../generated/prisma/client.js';
+import { PrismaService } from '../database/prisma.service';
 import { UsersService } from '../users/users.service';
 import { CreateReturnDto } from './dto/create-return.dto';
-import { ReturnRequest } from './schemas/return.schema';
-import { Order } from '../orders/schemas/order.schema';
+
+type ReturnWithItems = PrismaReturnRequest & {
+  items: PrismaReturnItem[];
+};
+
+type PopulatedUser = {
+  id: string;
+  name: string;
+  email: string;
+};
+
+type ReturnWithItemsAndUser = ReturnWithItems & {
+  user?: PopulatedUser | null;
+};
 
 @Injectable()
 export class ReturnsService {
 
-  private readonly ACTIVE_STATUSES = [
+  private readonly ACTIVE_STATUSES: ReturnStatus[] = [
     'requested',
     'approved',
     'item_received',
   ];
 
   constructor(
-    @InjectModel(ReturnRequest.name)
-    private readonly returnModel: Model<ReturnRequest>,
-    @InjectModel(Order.name) private readonly orderModel: Model<Order>,
+    private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly usersService: UsersService,
   ) { }
@@ -44,19 +59,20 @@ export class ReturnsService {
 
     // Find the order
     let order;
-    if (Types.ObjectId.isValid(cleanOrderId) && cleanOrderId.length === 24) {
-      order = await this.orderModel
-        .findOne({ _id: cleanOrderId, userId: new Types.ObjectId(user.id) })
-        .exec();
+    if (/^[0-9a-fA-F]{24}$/.test(cleanOrderId)) {
+      order = await this.prisma.order.findFirst({
+        where: { id: cleanOrderId, userId: user.id },
+      });
     } else {
-      const orders = await this.orderModel
-        .find({ userId: new Types.ObjectId(user.id) })
-        .sort({ createdAt: -1 })
-        .limit(100)
-        .exec();
-      order = orders.find((o) =>
-        o._id.toString().toUpperCase().endsWith(cleanOrderId.toUpperCase()),
-      );
+      const orders = await this.prisma.order.findMany({
+        where: { userId: user.id },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      });
+      order =
+        orders.find((o) =>
+          o.id.toUpperCase().endsWith(cleanOrderId.toUpperCase()),
+        ) ?? null;
     }
 
     if (!order) {
@@ -71,14 +87,14 @@ export class ReturnsService {
       );
     }
 
-
-    const activeReturnsForOrder = await this.returnModel
-      .find({
-        userId: new Types.ObjectId(user.id),
-        orderId: order._id.toString(),
-        status: { $in: this.ACTIVE_STATUSES },
-      })
-      .exec();
+    const activeReturnsForOrder = await this.prisma.returnRequest.findMany({
+      where: {
+        userId: user.id,
+        orderId: order.id,
+        status: { in: this.ACTIVE_STATUSES },
+      },
+      include: { items: true },
+    });
 
     if (activeReturnsForOrder.length > 0) {
       const incomingProductIds = new Set(
@@ -109,8 +125,8 @@ export class ReturnsService {
     console.log('CREATE OBJECT =====================');
 
     const payload = {
-      userId: new Types.ObjectId(user.id),
-      orderId: order._id.toString(),
+      userId: user.id,
+      orderId: order.id,
       items: dto.items,
       totalItems: dto.items.length,
       totalReturnAmount: dto.items.reduce(
@@ -126,26 +142,59 @@ export class ReturnsService {
 
     console.log(JSON.stringify(payload, null, 2));
 
-    const ret = await this.returnModel.create(payload);
-    return { return: ret };
+    const ret = await this.prisma.returnRequest.create({
+      data: {
+        userId: user.id,
+        orderId: order.id,
+        items: {
+          create: dto.items.map((item) => ({
+            productId: item.productId,
+            productName: item.productName,
+            productImage: item.productImage ?? undefined,
+            productSize: item.productSize ?? undefined,
+            productColor: item.productColor ?? undefined,
+            quantity: item.quantity ?? 1,
+            price: item.price ?? undefined,
+            sku: item.sku ?? undefined,
+            variantId: item.variantId ?? undefined,
+          })),
+        },
+        totalItems: dto.items.length,
+        totalReturnAmount: dto.items.reduce(
+          (sum, item) => sum + ((item.price || 0) * item.quantity),
+          0,
+        ),
+        reason: dto.reason,
+        description: dto.description ?? undefined,
+        images: dto.images || [],
+        exchangeSize: dto.exchangeSize ?? undefined,
+        pickupAddress: dto.pickupAddress
+          ? (dto.pickupAddress as Prisma.InputJsonValue)
+          : undefined,
+      },
+      include: { items: true },
+    });
+    return { return: this.toReturnResponse(ret) };
   }
 
   async getMyReturns(token: string) {
     const user = await this.resolveUser(token);
-    const returns = await this.returnModel
-      .find({ userId: new Types.ObjectId(user.id) })
-      .sort({ createdAt: -1 })
-      .exec();
-    return { returns };
+    const records = await this.prisma.returnRequest.findMany({
+      where: { userId: user.id },
+      orderBy: { createdAt: 'desc' },
+      include: { items: true },
+    });
+    return { returns: records.map((ret) => this.toReturnResponse(ret)) };
   }
 
   async getById(token: string, id: string) {
     const user = await this.resolveUser(token);
-    const ret = await this.returnModel
-      .findOne({ _id: id, userId: new Types.ObjectId(user.id) })
-      .exec();
+    const ret = await this.prisma.returnRequest.findFirst({
+      where: { id, userId: user.id },
+      include: { items: true },
+    });
     if (!ret) throw new BadRequestException('Return request not found');
-    return { return: ret };
+    return { return: this.toReturnResponse(ret) };
   }
 
   async getAll(token: string) {
@@ -153,13 +202,17 @@ export class ReturnsService {
     if (user.role !== 'admin') {
       throw new UnauthorizedException('Admin access required');
     }
-    const returns = await this.returnModel
-      .find()
-      .populate('userId', 'name email')
-      .sort({ createdAt: -1 })
-      .exec();
+    const records = await this.prisma.returnRequest.findMany({
+      orderBy: { createdAt: 'desc' },
+      include: {
+        items: true,
+        user: { select: { id: true, name: true, email: true } },
+      },
+    });
 
-    return { returns };
+    return {
+      returns: records.map((ret) => this.toReturnResponse(ret, true)),
+    };
   }
 
   async updateStatus(
@@ -171,20 +224,68 @@ export class ReturnsService {
     if (user.role !== 'admin') {
       throw new UnauthorizedException('Admin access required');
     }
-    const ret = await this.returnModel
-      .findByIdAndUpdate(
-        id,
-        {
-          $set: {
-            status: body.status,
-            ...(body.adminRemarks ? { adminRemarks: body.adminRemarks } : {}),
-          },
-        },
-        { new: true },
-      )
-      .exec();
-    if (!ret) throw new BadRequestException('Return request not found');
-    return { return: ret };
+    const existing = await this.prisma.returnRequest.findUnique({
+      where: { id },
+      include: { items: true },
+    });
+    if (!existing) throw new BadRequestException('Return request not found');
+
+    const ret = await this.prisma.returnRequest.update({
+      where: { id },
+      data: {
+        status: body.status as ReturnStatus,
+        ...(body.adminRemarks ? { adminRemarks: body.adminRemarks } : {}),
+      },
+      include: { items: true },
+    });
+    return { return: this.toReturnResponse(ret) };
+  }
+
+  private toReturnResponse(ret: ReturnWithItemsAndUser, populateUser = false) {
+    const populatedUser = populateUser ? ret.user : undefined;
+    return {
+      _id: ret.id,
+      userId: populatedUser
+        ? {
+            _id: populatedUser.id,
+            name: populatedUser.name,
+            email: populatedUser.email,
+          }
+        : ret.userId,
+      orderId: ret.orderId,
+      items: ret.items.map((item) => ({
+        productId: item.productId,
+        productName: item.productName,
+        productImage: item.productImage ?? undefined,
+        productSize: item.productSize ?? undefined,
+        productColor: item.productColor ?? undefined,
+        quantity: item.quantity,
+        price: item.price ?? undefined,
+        sku: item.sku ?? undefined,
+        variantId: item.variantId ?? undefined,
+      })),
+      reason: ret.reason,
+      description: ret.description ?? undefined,
+      images: ret.images,
+      status: ret.status,
+      pickupDate: ret.pickupDate ?? undefined,
+      refundAmount: ret.refundAmount,
+      refundStatus: ret.refundStatus,
+      exchangeSize: ret.exchangeSize ?? undefined,
+      pickupAddress: ret.pickupAddress ?? undefined,
+      adminRemarks: ret.adminRemarks ?? undefined,
+      totalItems: ret.totalItems,
+      totalReturnAmount: ret.totalReturnAmount,
+      approvedBy: ret.approvedBy ?? undefined,
+      approvedAt: ret.approvedAt ?? undefined,
+      rejectedAt: ret.rejectedAt ?? undefined,
+      refundTransactionId: ret.refundTransactionId ?? undefined,
+      pickupTrackingId: ret.pickupTrackingId ?? undefined,
+      isExchange: ret.isExchange,
+      exchangeOrderId: ret.exchangeOrderId ?? undefined,
+      createdAt: ret.createdAt,
+      updatedAt: ret.updatedAt,
+    };
   }
 
   private async resolveUser(token: string) {

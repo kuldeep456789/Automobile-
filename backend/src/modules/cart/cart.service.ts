@@ -1,23 +1,25 @@
-import { BadRequestException, Injectable, UnauthorizedException, } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
+import {
+  BadRequestException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { Model, Types } from 'mongoose';
+import { PrismaService } from '../database/prisma.service';
 import { UsersService } from '../users/users.service';
 import { AddCartItemDto } from './dto/add-cart-item.dto';
-import { Cart } from './schemas/cart-item.schema';
 
 @Injectable()
 export class CartService {
   constructor(
-    @InjectModel(Cart.name) private readonly cartModel: Model<Cart>,
+    private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly usersService: UsersService,
-  ) { }
+  ) {}
 
   async getCart(token: string) {
     const user = await this.resolveUser(token);
     const cart = await this.getOrCreateCart(user.id);
-    return { cart };
+    return { cart: this.toResponse(cart) };
   }
 
   async addItem(token: string, dto: AddCartItemDto) {
@@ -27,18 +29,26 @@ export class CartService {
 
     const user = await this.resolveUser(token);
     const cart = await this.getOrCreateCart(user.id);
-    const existingItem = cart.items.find(
-      (item) => item.productId === dto.productId,
-    );
 
-    if (existingItem) {
-      existingItem.quantity += dto.quantity;
-    } else {
-      cart.items.push({ productId: dto.productId, quantity: dto.quantity });
-    }
+    await this.prisma.cartItem.upsert({
+      where: {
+        cartId_productId: {
+          cartId: cart.id,
+          productId: dto.productId,
+        },
+      },
+      create: {
+        cartId: cart.id,
+        productId: dto.productId,
+        quantity: dto.quantity,
+      },
+      update: {
+        quantity: { increment: dto.quantity },
+      },
+    });
 
-    await cart.save();
-    return { cart };
+    const updated = await this.findCartById(cart.id);
+    return { cart: this.toResponse(updated) };
   }
 
   async removeItem(token: string, productId: string) {
@@ -48,9 +58,16 @@ export class CartService {
 
     const user = await this.resolveUser(token);
     const cart = await this.getOrCreateCart(user.id);
-    cart.items = cart.items.filter((item) => item.productId !== productId);
-    await cart.save();
-    return { cart };
+
+    await this.prisma.cartItem.deleteMany({
+      where: {
+        cartId: cart.id,
+        productId,
+      },
+    });
+
+    const updated = await this.findCartById(cart.id);
+    return { cart: this.toResponse(updated) };
   }
 
   private async resolveUser(token: string) {
@@ -69,10 +86,48 @@ export class CartService {
   }
 
   private async getOrCreateCart(userId: string) {
-    const objectId = new Types.ObjectId(userId);
-    return (
-      (await this.cartModel.findOne({ userId: objectId }).exec()) ??
-      (await this.cartModel.create({ userId: objectId, items: [] }))
-    );
+    const existing = await this.prisma.cart.findUnique({
+      where: { userId },
+      include: { items: true },
+    });
+
+    if (existing) return existing;
+
+    return this.prisma.cart.create({
+      data: { userId },
+      include: { items: true },
+    });
+  }
+
+  private async findCartById(id: string) {
+    const cart = await this.prisma.cart.findUnique({
+      where: { id },
+      include: { items: true },
+    });
+
+    if (!cart) {
+      throw new UnauthorizedException('Invalid or expired token');
+    }
+
+    return cart;
+  }
+
+  private toResponse(cart: {
+    id: string;
+    userId: string;
+    createdAt: Date;
+    updatedAt: Date;
+    items?: Array<{ productId: string; quantity: number }>;
+  }) {
+    return {
+      _id: cart.id,
+      userId: cart.userId,
+      items: (cart.items ?? []).map((item) => ({
+        productId: item.productId,
+        quantity: item.quantity,
+      })),
+      createdAt: cart.createdAt,
+      updatedAt: cart.updatedAt,
+    };
   }
 }

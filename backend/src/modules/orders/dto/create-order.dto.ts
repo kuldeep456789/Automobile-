@@ -71,10 +71,6 @@ export class CreateOrderDto {
   shippingDetails?: any;
 
   @IsOptional()
-  @IsString()
-  couponCode?: string;
-
-  @IsOptional()
   @IsNumber()
   discountAmount?: number;
 
