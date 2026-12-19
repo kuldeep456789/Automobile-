@@ -17,7 +17,6 @@ import { CategoriesModule } from './modules/categories/categories.module';
 import { ProductsModule } from './modules/products/products.module';
 import { SearchModule } from './modules/search/search.module';
 
-import { AdminModule } from './modules/admin/admin.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { CartModule } from './modules/cart/cart.module';
 import { WishlistModule } from './modules/wishlist/wishlist.module';
@@ -48,7 +47,6 @@ import { SettingsModule } from './modules/settings/settings.module';
     ProductsModule,
     SearchModule,
 
-    AdminModule,
     AuthModule,
     UsersModule,
     CartModule,

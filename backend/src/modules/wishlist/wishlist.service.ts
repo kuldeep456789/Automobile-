@@ -84,12 +84,16 @@ export class WishlistService {
 
   private async getOrCreateWishlist(userId: string) {
     return (
-      (await this.prisma.wishlist.findUnique({ where: { userId } })) ??
+      (await this.prisma.wishlist.findUnique({
+        where: { userId },
+        include: { items: true },
+      })) ??
       (await this.prisma.wishlist.create({
         data: {
           userId,
           items: { create: [] },
         },
+        include: { items: true },
       }))
     );
   }

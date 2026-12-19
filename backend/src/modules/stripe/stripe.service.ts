@@ -4,14 +4,13 @@ import {
   Logger,
   UnauthorizedException,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
 import { JwtService } from '@nestjs/jwt';
-import { Model, Types } from 'mongoose';
 import Stripe from 'stripe';
+import type { OrderCurrency } from '../../../generated/prisma/client.js';
+import { PrismaService } from '../database/prisma.service';
 import { UsersService } from '../users/users.service';
 import { CjService } from '../cj/cj.service';
 import { RedisService } from '../redis/redis.service';
-import { Order } from '../orders/schemas/order.schema';
 import { CreateCheckoutSessionDto } from './dto/create-checkout-session.dto';
 
 interface PendingIntent {
@@ -45,7 +44,7 @@ export class StripeService {
   private readonly allowedCurrencies = ['INR', 'USD', 'EUR'];
 
   constructor(
-    @InjectModel(Order.name) private readonly orderModel: Model<Order>,
+    private readonly prisma: PrismaService,
     private readonly jwtService: JwtService,
     private readonly usersService: UsersService,
     private readonly cjService: CjService,
@@ -109,8 +108,10 @@ export class StripeService {
       successDescription: `Order #${order.id}`,
     });
 
-    order.checkoutSessionId = session.id;
-    await order.save();
+    await this.prisma.order.update({
+      where: { id: order.id },
+      data: { checkoutSessionId: session.id },
+    });
 
     const intent: PendingIntent = {
       userId: user.id,
@@ -327,39 +328,74 @@ export class StripeService {
         : session.payment_intent?.id;
 
     if (intent.existingOrderId) {
-      const order = await this.orderModel.findById(intent.existingOrderId).exec();
+      const order = await this.prisma.order.findUnique({
+        where: { id: intent.existingOrderId },
+      });
       if (order && order.paymentStatus !== 'paid') {
-        order.checkoutSessionId = session.id;
-        order.paymentIntentId = paymentIntentId;
-        order.paymentReference = session.id;
-        order.paymentStatus = 'paid';
-        order.status = 'confirmed';
-        // Keep the order's displayed currency in sync with what was actually
-        // charged at checkout (the order may have been created in a
-        // different currency than the one the user paid in).
-        order.currency = intent.currency;
-        await order.save();
-        this.syncCj(order);
+        const updated = await this.prisma.order.update({
+          where: { id: order.id },
+          data: {
+            checkoutSessionId: session.id,
+            paymentIntentId,
+            paymentReference: session.id,
+            paymentStatus: 'paid',
+            status: 'confirmed',
+            // Keep the order's displayed currency in sync with what was actually
+            // charged at checkout (the order may have been created in a
+            // different currency than the one the user paid in).
+            currency: intent.currency as OrderCurrency,
+          },
+          include: { items: true, shippingDetails: true },
+        });
+        this.syncCj(updated);
       }
     } else {
-      const existing = await this.orderModel
-        .findOne({ checkoutSessionId: session.id })
-        .exec();
+      const existing = await this.prisma.order.findUnique({
+        where: { checkoutSessionId: session.id },
+        include: { items: true, shippingDetails: true },
+      });
       if (existing) {
         this.syncCj(existing);
       } else {
-        const order = await this.orderModel.create({
-          userId: new Types.ObjectId(intent.userId),
-          items: intent.items,
-          totalAmount: intent.totalAmount,
-          currency: intent.currency,
-          status: 'confirmed',
-          paymentProvider: 'Stripe',
-          paymentStatus: 'paid',
-          paymentReference: session.id,
-          checkoutSessionId: session.id,
-          paymentIntentId,
-          shippingDetails: intent.shippingDetails,
+        const order = await this.prisma.order.create({
+          data: {
+            userId: intent.userId,
+            totalAmount: intent.totalAmount,
+            currency: intent.currency as OrderCurrency,
+            status: 'confirmed',
+            paymentProvider: 'Stripe',
+            paymentStatus: 'paid',
+            paymentReference: session.id,
+            checkoutSessionId: session.id,
+            paymentIntentId,
+            items: {
+              create: intent.items.map((item) => ({
+                productId: item.productId,
+                quantity: item.quantity,
+                vid: item.vid,
+                sku: item.sku,
+                color: item.color,
+                size: item.size,
+              })),
+            },
+            ...(intent.shippingDetails
+              ? {
+                  shippingDetails: {
+                    create: {
+                      customerName: intent.shippingDetails.customerName,
+                      address: intent.shippingDetails.address,
+                      city: intent.shippingDetails.city,
+                      province: intent.shippingDetails.province,
+                      countryCode: intent.shippingDetails.countryCode,
+                      country: intent.shippingDetails.country,
+                      zip: intent.shippingDetails.zip,
+                      phone: intent.shippingDetails.phone,
+                    },
+                  },
+                }
+              : {}),
+          },
+          include: { items: true, shippingDetails: true },
         });
         this.syncCj(order);
       }
@@ -380,14 +416,19 @@ export class StripeService {
       return;
     }
 
-    const order = await this.orderModel
-      .findOne({ paymentIntentId: intent.id })
-      .exec();
+    const order = await this.prisma.order.findFirst({
+      where: { paymentIntentId: intent.id },
+    });
     if (order && order.paymentStatus !== 'paid') {
-      order.paymentStatus = 'paid';
-      order.status = 'confirmed';
-      await order.save();
-      this.syncCj(order);
+      const updated = await this.prisma.order.update({
+        where: { id: order.id },
+        data: {
+          paymentStatus: 'paid',
+          status: 'confirmed',
+        },
+        include: { items: true, shippingDetails: true },
+      });
+      this.syncCj(updated);
     }
   }
 
@@ -411,9 +452,9 @@ export class StripeService {
         ? session.payment_intent
         : session.payment_intent?.id;
 
-    const order = await this.orderModel
-      .findOne({ checkoutSessionId: session.id })
-      .exec();
+    const order = await this.prisma.order.findUnique({
+      where: { checkoutSessionId: session.id },
+    });
     if (!order) return null;
 
     if (paymentIntentId) {
@@ -426,8 +467,10 @@ export class StripeService {
         if (chargeId) {
           const charge = await this.stripe.charges.retrieve(chargeId);
           if (charge.receipt_url && !order.receiptUrl) {
-            order.receiptUrl = charge.receipt_url;
-            await order.save();
+            await this.prisma.order.update({
+              where: { id: order.id },
+              data: { receiptUrl: charge.receipt_url },
+            });
           }
         }
       } catch (err: any) {
@@ -435,7 +478,7 @@ export class StripeService {
       }
     }
 
-    return String(order._id);
+    return order.id;
   }
 
   private validateCurrency(currency: string): string {
@@ -543,13 +586,15 @@ export class StripeService {
   private async getOwnedOrder(userId: string, orderId: string) {
     const cleanOrderId = (orderId || '').trim().replace(/^#/, '');
     const cleanUserId = (userId || '').trim();
-    if (!Types.ObjectId.isValid(cleanOrderId)) {
+    if (!cleanOrderId) {
       return null;
     }
-    const filter: any = { _id: new Types.ObjectId(cleanOrderId) };
-    if (Types.ObjectId.isValid(cleanUserId)) {
-      filter.userId = new Types.ObjectId(cleanUserId);
-    }
-    return this.orderModel.findOne(filter).exec();
+    return this.prisma.order.findFirst({
+      where: {
+        id: cleanOrderId,
+        ...(cleanUserId ? { userId: cleanUserId } : {}),
+      },
+      include: { items: true, shippingDetails: true },
+    });
   }
 }

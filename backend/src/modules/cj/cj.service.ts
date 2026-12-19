@@ -6,12 +6,9 @@ import {
   NotFoundException,
   OnModuleInit,
 } from '@nestjs/common';
-import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { PrismaService } from '../database/prisma.service';
 import { RedisService } from '../redis/redis.service';
 import { REDIS_TTL } from '../redis/redis.constants';
-import { Order } from '../orders/schemas/order.schema';
-import { Product, ProductDocument } from '../products/schemas/product.schema';
 import {
   Automobiles,
   getAllSyncTargets,
@@ -65,12 +62,10 @@ export class CjService implements OnModuleInit {
   private static readonly WAREHOUSE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
   constructor(
+    private readonly prisma: PrismaService,
     private readonly redisService: RedisService,
     private readonly cjClient: CjClient,
     private readonly searchIndexService?: SearchIndexService,
-    @InjectModel(Order.name) private readonly orderModel?: Model<Order>,
-    @InjectModel(Product.name)
-    private readonly productModel?: Model<ProductDocument>,
   ) { }
 
   async onModuleInit() {
@@ -331,18 +326,14 @@ export class CjService implements OnModuleInit {
     if (mappedProducts.length === 0) {
       const message = `CJ order sync rejected: no valid products. ${resolutionErrors.join('; ')}`;
       order.cjSyncError = message;
-      if (typeof order.save === 'function') {
-        await order.save().catch(() => undefined);
-      }
+      await this.persistOrderCjFields(order);
       this.logger.error(`[CJ] Order ${orderNumber} sync blocked. ${message}`);
       return false;
     }
 
     if (resolutionErrors.length > 0) {
       order.cjSyncError = resolutionErrors.join('; ');
-      if (typeof order.save === 'function') {
-        await order.save().catch(() => undefined);
-      }
+      await this.persistOrderCjFields(order);
     }
 
     const base = this.buildOrderBase(order, shipping);
@@ -361,9 +352,7 @@ export class CjService implements OnModuleInit {
       order.cjOrderId = cjOrderId;
       order.cjOrderIds = [cjOrderId];
       order.status = 'processing';
-      if (typeof order.save === 'function') {
-        await order.save();
-      }
+      await this.persistOrderCjFields(order);
       this.logger.log(
         `[CJ] Order ${orderNumber} successfully created on CJ! CJ Order ID: ${cjOrderId}`,
       );
@@ -385,9 +374,7 @@ export class CjService implements OnModuleInit {
         }),
       );
       order.cjSyncError = errorMsg;
-      if (typeof order.save === 'function') {
-        await order.save().catch(() => undefined);
-      }
+      await this.persistOrderCjFields(order);
       return false;
     }
   }
@@ -529,9 +516,7 @@ export class CjService implements OnModuleInit {
       } else {
         order.cjSyncError = failures.join('; ');
       }
-      if (typeof order.save === 'function') {
-        await order.save().catch(() => undefined);
-      }
+      await this.persistOrderCjFields(order);
       this.logger.log(
         `[CJ] Order ${orderNumber} split into ${createdIds.length}/${groups.length} CJ orders: ${createdIds.join(', ')}`,
       );
@@ -539,10 +524,24 @@ export class CjService implements OnModuleInit {
     }
 
     order.cjSyncError = failures.join('; ') || 'CJ split order creation failed';
-    if (typeof order.save === 'function') {
-      await order.save().catch(() => undefined);
-    }
+    await this.persistOrderCjFields(order);
     return false;
+  }
+
+  private async persistOrderCjFields(order: any): Promise<void> {
+    const orderId = order?.id || order?._id?.toString?.();
+    if (!orderId) return;
+    await this.prisma.order
+      .update({
+        where: { id: String(orderId) },
+        data: {
+          cjOrderId: order.cjOrderId ?? null,
+          cjOrderIds: Array.isArray(order.cjOrderIds) ? order.cjOrderIds : [],
+          cjSyncError: order.cjSyncError ?? null,
+          ...(order.status ? { status: order.status } : {}),
+        },
+      })
+      .catch(() => undefined);
   }
 
   /** Group products into per-vid batches so incompatible vids never mix. */
@@ -651,12 +650,10 @@ export class CjService implements OnModuleInit {
   async syncOrderById(
     orderId: string,
   ): Promise<{ success: boolean; message: string; cjOrderId?: string }> {
-    if (!this.orderModel) {
-      throw new InternalServerErrorException(
-        'OrderModel is not injected in CjService',
-      );
-    }
-    const order = await this.orderModel.findById(orderId).exec();
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      include: { items: true, shippingDetails: true },
+    });
     if (!order) {
       throw new NotFoundException(`Order #${orderId} not found in database`);
     }
@@ -666,7 +663,7 @@ export class CjService implements OnModuleInit {
       return {
         success: true,
         message: `Order #${orderId} successfully synced to CJ Dropshipping!`,
-        cjOrderId: order.cjOrderId,
+        cjOrderId: order.cjOrderId ?? undefined,
       };
     } else {
       return {
@@ -1217,22 +1214,24 @@ export class CjService implements OnModuleInit {
       (await this.redisService.getJson<any[]>(WAREHOUSE_LEGACY_ALL)) ??
       [];
 
-    // If Redis does not have the catalog, load directly from local MongoDB store
-    if ((!warehouse || warehouse.length === 0) && this.productModel) {
+    // If Redis does not have the catalog, load directly from PostgreSQL store
+    if (!warehouse || warehouse.length === 0) {
       try {
         this.logger.log(
-          '[CJ] Warehouse key missing in Redis — loading catalog from MongoDB store...',
+          '[CJ] Warehouse key missing in Redis — loading catalog from PostgreSQL store...',
         );
-        const mongoProducts = await this.productModel.find().lean().exec();
-        if (mongoProducts && mongoProducts.length > 0) {
-          warehouse = mongoProducts;
+        const dbProducts = await this.prisma.product.findMany({
+          include: { variants: true },
+        });
+        if (dbProducts && dbProducts.length > 0) {
+          warehouse = dbProducts;
           this.logger.log(
-            `[CJ] Loaded ${warehouse.length} products from MongoDB into warehouse cache`,
+            `[CJ] Loaded ${warehouse.length} products from PostgreSQL into warehouse cache`,
           );
         }
       } catch (err: any) {
         this.logger.warn(
-          `[CJ] Failed to load warehouse from MongoDB: ${err?.message ?? err}`,
+          `[CJ] Failed to load warehouse from PostgreSQL: ${err?.message ?? err}`,
         );
       }
     }
@@ -1461,15 +1460,13 @@ export class CjService implements OnModuleInit {
       return this.warehouseCache.length;
     }
 
-    if (this.productModel) {
-      try {
-        const count = await this.productModel.countDocuments().exec();
-        if (count > 0) return count;
-      } catch (err: any) {
-        this.logger.warn(
-          `[CJ] Mongo countDocuments check error: ${err?.message ?? err}`,
-        );
-      }
+    try {
+      const count = await this.prisma.product.count();
+      if (count > 0) return count;
+    } catch (err: any) {
+      this.logger.warn(
+        `[CJ] Prisma product count check error: ${err?.message ?? err}`,
+      );
     }
 
     const cached = await this.redisService.getJson<number>(
@@ -1552,61 +1549,92 @@ export class CjService implements OnModuleInit {
       }
     }
 
-    // 2. MongoDB durable persistence
-    if (this.productModel) {
-      try {
-        // Full backfill on first run (empty collection), incremental upsert after.
-        let docs: any[] = [];
-        if (changedPids.size > 0) {
-          const productMap = new Map<string, any>();
-          for (const p of allProducts) {
-            productMap.set(String(p.pid || p.id || p._id || ''), p);
-          }
-          docs = Array.from(changedPids)
-            .map((pid) => productMap.get(pid))
-            .filter(Boolean)
-            .map((p: any) => this.toProductDoc(p));
+    // 2. PostgreSQL durable persistence
+    try {
+      // Full backfill on first run (empty table), incremental upsert after.
+      let docs: any[] = [];
+      if (changedPids.size > 0) {
+        const productMap = new Map<string, any>();
+        for (const p of allProducts) {
+          productMap.set(String(p.pid || p.id || p._id || ''), p);
         }
+        docs = Array.from(changedPids)
+          .map((pid) => productMap.get(pid))
+          .filter(Boolean)
+          .map((p: any) => this.toProductDoc(p));
+      }
 
-        const existingCount =
-          (await this.productModel.estimatedDocumentCount().catch(() => 0)) ??
-          0;
-        if (existingCount === 0 && allProducts.length > 0) {
-          docs = allProducts.map((p: any) => this.toProductDoc(p));
-          this.logger.log(
-            `[Sync] MongoDB empty — backfilling all ${docs.length} products`,
-          );
-        }
-
-        if (docs.length > 0) {
-          const ops = docs.map((doc) => ({
-            updateOne: {
-              filter: { pid: doc.pid },
-              update: { $set: doc },
-              upsert: true,
-            },
-          }));
-
-          for (let i = 0; i < ops.length; i += 500) {
-            await this.productModel.bulkWrite(ops.slice(i, i + 500), {
-              ordered: false,
-            });
-          }
-          this.logger.log(`[Sync] MongoDB upserted ${docs.length} products`);
-        }
-
-        if (trulyDeleted.size > 0) {
-          const deletedArr = Array.from(trulyDeleted);
-          await this.productModel.deleteMany({ pid: { $in: deletedArr } });
-          this.logger.log(
-            `[Sync] MongoDB deleted ${deletedArr.length} removed products`,
-          );
-        }
-      } catch (err: any) {
-        this.logger.warn(
-          `[Sync] MongoDB persistence failed: ${err?.message ?? err}`,
+      const existingCount = await this.prisma.product.count().catch(() => 0);
+      if (existingCount === 0 && allProducts.length > 0) {
+        docs = allProducts.map((p: any) => this.toProductDoc(p));
+        this.logger.log(
+          `[Sync] PostgreSQL empty — backfilling all ${docs.length} products`,
         );
       }
+
+      if (docs.length > 0) {
+        for (let i = 0; i < docs.length; i += 25) {
+          await Promise.all(
+            docs.slice(i, i + 25).map((doc) => {
+              const { variants = [], ...productFields } = doc;
+              const variantRows = (variants as any[]).map((v: any) => ({
+                vid: v?.vid != null ? String(v.vid) : null,
+                variantId: v?.variantId != null ? String(v.variantId) : null,
+                variantKey: v?.variantKey != null ? String(v.variantKey) : null,
+                sku:
+                  v?.sku != null
+                    ? String(v.sku)
+                    : v?.variantSku != null
+                      ? String(v.variantSku)
+                      : null,
+                color: v?.color != null ? String(v.color) : null,
+                size: v?.size != null ? String(v.size) : null,
+                stock: typeof v?.stock === 'number' ? v.stock : null,
+                price:
+                  typeof v?.price === 'number'
+                    ? v.price
+                    : v?.variantSellPrice != null
+                      ? Number(v.variantSellPrice)
+                      : null,
+                variantImage:
+                  v?.variantImage != null ? String(v.variantImage) : null,
+                image: v?.image != null ? String(v.image) : null,
+                data: v && typeof v === 'object' ? v : {},
+              }));
+
+              return this.prisma.product.upsert({
+                where: { pid: doc.pid },
+                create: {
+                  ...productFields,
+                  variants: { create: variantRows },
+                },
+                update: {
+                  ...productFields,
+                  variants: {
+                    deleteMany: {},
+                    create: variantRows,
+                  },
+                },
+              });
+            }),
+          );
+        }
+        this.logger.log(`[Sync] PostgreSQL upserted ${docs.length} products`);
+      }
+
+      if (trulyDeleted.size > 0) {
+        const deletedArr = Array.from(trulyDeleted);
+        await this.prisma.product.deleteMany({
+          where: { pid: { in: deletedArr } },
+        });
+        this.logger.log(
+          `[Sync] PostgreSQL deleted ${deletedArr.length} removed products`,
+        );
+      }
+    } catch (err: any) {
+      this.logger.warn(
+        `[Sync] PostgreSQL persistence failed: ${err?.message ?? err}`,
+      );
     }
 
     // 3. Drop per-product cache keys for truly deleted products
